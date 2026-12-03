@@ -15,6 +15,85 @@ The app is intentionally boring to run:
 - LARC/PAN loaded from a pinned CDN module for component coordination
 - optional multi-tenant SaaS mode: per-venue database + hostname, resolved per request (off by default — see [Multi-Tenant / SaaS Mode](#multi-tenant--saas-mode))
 
+## Status and verification
+
+Status: **working prototype**. Source was reviewed domain by domain; the app was run locally against a throwaway database and demo seed data. Production use and the live-venue deployment described in this repo's `CLAUDE.md` were not verified.
+
+What has been run and observed (PHP 8.2.35, MariaDB 10.7.8, throwaway database):
+
+- `php database/seed.php` followed by `php scripts/migrate.php` (48 migrations applied), then `php -S ... public/router.php`. Login, dashboard, event workspace, pipeline, Booking Inbox and the public event page rendered. The screenshots below came from that run.
+- `./tests/run-php-tests.sh` (hermetic, no database): 32 passed, 28 skipped because they need a database.
+- `RUN_DB_TESTS=1 ./tests/run-php-tests.sh` against a freshly seeded and migrated throwaway database: 58 ok, 1 skipped (`contract_signing_test.php` is manual), 1 failed. The failure, `event_owner_guard_db_test.php`, reported that it needs a second non-admin user, which the demo seed does not create; it is an environment gap, not an assertion failure.
+- `php -l` over the 209 PHP files under `src/`: 0 syntax errors.
+
+Not verified: the shell integration suite (`./run-tests.sh`, which can trigger real mail sends), the headless-Chromium UI suite, PHPStan, CI results, multi-tenant SaaS mode, and every external integration (Square, Stripe, Dropbox Sign, Google, FCM, the nine promotion adapters, the local `claude` CLI used by the AI assistant). None were exercised against live services.
+
+Observation while setting up: on a fresh database, `php database/seed.php` alone leaves 48 migrations pending, and the public event page (`/e/<slug>`) returned HTTP 500 (`Unknown column 'r.address'`) until `php scripts/migrate.php` had run. The "Database Schema & Migrations" section below says a fresh `schema.sql` database starts with zero pending migrations; that did not match what was observed.
+
+## Screenshots
+
+Captured from the running app against the generic demo seed (venue "Demo Venue", `*@demo.local` / `example.com` contacts, a single "Demo Booker" inquiry). No real venue, band, customer or staff data is shown.
+
+![Dashboard listing upcoming demo events with a date filter sidebar](docs/screenshots/dashboard.png)
+
+![Event workspace for the demo event "Local Band Showcase", showing the readiness panel and tabs](docs/screenshots/event-workspace.png)
+
+![Pipeline board grouping demo events by operational status](docs/screenshots/pipeline.png)
+
+![Booking Inbox showing one synthetic demo inquiry with claim, reply and onboard actions](docs/screenshots/booking-inbox.png)
+
+![Public event page for the demo event "Punk Rock Karaoke"](docs/screenshots/public-event-page.png)
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Pages[Static HTML + native Web Components] -->|fetch /api| Entry[public/api/index.php]
+  Entry --> TC[Tenant/TenantContext<br/>hostname to tenant, SaaS mode only]
+  TC --> DB[(MySQL / MariaDB<br/>one DB, or one per tenant)]
+  Entry --> K[src/Kernel.php<br/>constrained path routing]
+  K --> EP[Endpoint classes in src/*.php]
+  EP --> DB
+  EP --> Ext[Contracts + signature providers, Square/Stripe payments,<br/>ticketing + scanner, Booking Inbox, Promote adapters]
+  EP --> Proc[Processes/Runtime/Engine<br/>DB-backed resumable steps]
+  Cron[scripts/ cron jobs] --> DB
+  Rt[src/Realtime.php<br/>SSE polling db_history] --> Pages
+```
+
+In SaaS mode `TenantContext` resolves the request hostname to a tenant database before any endpoint runs; in the default single-tenant mode there is one `DB_*` database. `docs/openapi.yaml` documents the API and `scripts/check-openapi-routes.php` compares it with the real router.
+
+## Quick start
+
+Versions used for the check: PHP 8.2.35 and MariaDB 10.7.8 (a private local instance on a non-default port).
+
+```bash
+cp .env.example .env     # set DB_HOST/DB_PORT/DB_USER/DB_PASSWORD, a throwaway DB_NAME, JWT_SECRET, and APP_URL
+php database/seed.php    # prints: Seed complete. Login: admin@venue.local / changeme
+php scripts/migrate.php  # applied 48 migrations on a fresh seed
+php -S 127.0.0.1:8000 -t public public/router.php
+```
+
+`seed.php` truncates tables and refuses to run against a database named `panic_backstage`, so use a disposable database name. In the check, `APP_URL` was set to the address the dev server listened on; with the example value (`http://localhost`) while serving from another host or port, the browser blocked app scripts by CORS. Run `php scripts/migrate.php` after seeding (see the observation above). The rest of local setup follows the existing "Local Setup" and "Running Locally" sections.
+
+## Tests
+
+```bash
+./tests/run-php-tests.sh                    # hermetic PHP tests
+RUN_DB_TESTS=1 ./tests/run-php-tests.sh     # also the DB-backed tests; point .env at a throwaway, seeded and migrated database
+```
+
+Observed: 32 passed / 28 skipped without a database; 58 ok / 1 manual skip / 1 failed (`event_owner_guard_db_test.php`, needs a second non-admin user) with one. `./run-tests.sh`, `node tests/ui/run.mjs` and PHPStan were not run for this README.
+
+## Limitations
+
+- Deployment and production use are asserted only in repo docs (`CLAUDE.md`) and were not verified.
+- Promotion adapters, Dropbox Sign, Square, Stripe, Google and FCM integrations were not exercised against live services.
+- Internal e-signature is a magic-link flow; the docs state clause text is starter boilerplate, not legal advice.
+- Payroll is a CSV export, not payroll processing.
+- SSE connections pin PHP-FPM workers, so realtime is opt-in and wants a dedicated pool.
+- AI features shell out to a locally logged-in `claude` CLI rather than an API-key path.
+- The repository contains venue-specific business data and fixtures; treat the repo's fixtures and internal docs as possibly real third-party data. The screenshots above were taken only from the generic demo seed.
+
 ## Current Architecture
 
 Panic Backstage is API-first. PHP endpoint classes return JSON only; HTML pages are static and use browser-native Web Components, `fetch()`, and LARC/PAN topic events to load and mutate data.
